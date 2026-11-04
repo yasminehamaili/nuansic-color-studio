@@ -56,10 +56,11 @@ CATEGORIES = ["uiux", "graphic_design", "home_interior", "fashion"]
 
 # Comma-separated list of allowed origins, e.g.
 #   ALLOWED_ORIGINS=https://nuansic.com,https://www.nuansic.com
-# Defaults to common local dev ports so nothing breaks locally, but this
-# MUST be set to the real deployed frontend domain(s) in production --
-# "*" (allow everything) means any website on the internet can call this
-# API from a visitor's browser, not just yours.
+# This MUST be set in production -- otherwise any website on the internet
+# could call this API from a visitor's browser, not just yours. Locally,
+# when it's unset, every origin is allowed -- simplest possible dev setup,
+# safe here because allow_credentials is never turned on (auth uses a
+# Bearer token, not cookies).
 _allowed = os.environ.get("ALLOWED_ORIGINS", "")
 ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()] or [
     # 8080 is where `npm run dev` actually serves: @lovable.dev/vite-tanstack-config
@@ -69,6 +70,9 @@ ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()] or [
     "http://localhost:3000",
     "http://localhost:5173",
 ]
+
+ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()]
+
 
 app = FastAPI(title="Palette AI")
 
@@ -127,11 +131,15 @@ async def rate_limit(request, call_next):
     return await call_next(request)
 
 # ---------------------------------------------------------------------------
-# CORS Middleware must be added LAST so it executes FIRST 
+# CORS Middleware must be added LAST so it executes FIRST
 # ---------------------------------------------------------------------------
+# ALLOWED_ORIGINS set (production): only those exact origins are allowed.
+# ALLOWED_ORIGINS unset (local dev): allow every origin -- simplest and
+# most reliable for local testing, never used in production since Railway
+# always has ALLOWED_ORIGINS set.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["*"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
