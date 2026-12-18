@@ -37,7 +37,7 @@ import hashlib
 import io
 import json
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 
 import numpy as np
 import requests
@@ -222,18 +222,49 @@ def _consume(owner_type: str, owner_key: str, max_credits: int) -> tuple[bool, i
         raise HTTPException(500, "Quota service error, please try again.")
 
 
+def _user_id_from_token(authorization: str | None) -> str | None:
+    """Supabase user id for a valid Bearer token, else None (anonymous)."""
+    if authorization and authorization.lower().startswith("bearer ") and _supabase_admin is not None:
+        token = authorization.split(" ", 1)[1]
+        try:
+            return _supabase_admin.auth.get_user(token).user.id
+        except Exception:
+            return None  # invalid/expired token -- treat as anonymous
+    return None
+
+
+def _peek(owner_type: str, owner_key: str, max_credits: int) -> int:
+    """Read-only twin of _consume(): how many generations are left today,
+    WITHOUT spending one. No row yet, or a row from an earlier day, means the
+    identity is on a fresh daily allowance."""
+    if _supabase_admin is None:
+        return max_credits
+    try:
+        result = (
+            _supabase_admin.table("generation_quota")
+            .select("credits_remaining, reset_date")
+            .eq("owner_type", owner_type)
+            .eq("owner_key", owner_key)
+            .limit(1)
+            .execute()
+        )
+    except Exception as e:
+        print(f"[quota] peek failed: {type(e).__name__}: {e}")
+        raise HTTPException(500, "Quota service error, please try again.")
+    if not result.data:
+        return max_credits
+    row = result.data[0]
+    if str(row["reset_date"]) != datetime.now(timezone.utc).date().isoformat():
+        return max_credits
+    return max(0, min(max_credits, int(row["credits_remaining"])))
+
+
 async def check_generation_quota(request: Request, authorization: str | None, x_device_id: str | None) -> dict:
     """Raises HTTPException(429) if the caller is out of credits for today.
     Returns {"remaining": int, "max": int} for the identity that was
     actually checked, so the response can show a live badge."""
 
-    user_id = None
-    if authorization and authorization.lower().startswith("bearer ") and _supabase_admin is not None:
-        token = authorization.split(" ", 1)[1]
-        try:
-            user_id = _supabase_admin.auth.get_user(token).user.id
-        except Exception:
-            user_id = None  # invalid/expired token -- treat as anonymous
+    user_id = _user_id_from_token(authorization)
 
     if user_id:
         allowed, remaining = _consume("user", user_id, USER_MAX_CREDITS)
@@ -474,6 +505,22 @@ def _llm_headline_for(category: str, base_hex: str, facts: dict) -> dict | None:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/generation-credits")
+def generation_credits(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
+):
+    """Today's remaining generations for the caller, WITHOUT spending one.
+    The frontend calls this on page load so the badge is correct after a
+    reload (otherwise it can only learn the count from a generation)."""
+    user_id = _user_id_from_token(authorization)
+    if user_id:
+        return {"remaining": _peek("user", user_id, USER_MAX_CREDITS), "max": USER_MAX_CREDITS}
+    device_key = x_device_id or _client_ip(request)
+    return {"remaining": _peek("device", device_key, ANON_DEVICE_MAX_CREDITS), "max": ANON_DEVICE_MAX_CREDITS}
 
 
 @app.get("/color-of-the-day")

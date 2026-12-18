@@ -13,6 +13,7 @@ type SavedPalette = {
 export function SavedPalettesPage() {
   const { user, loading: authLoading } = useRequireAuth();
   const [palettes, setPalettes] = useState<SavedPalette[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -24,8 +25,15 @@ export function SavedPalettesPage() {
       .from("palettes")
       .select("id, colors, created_at")
       .order("created_at", { ascending: false })
-      .then(({ data }) => {
-        if (!cancelled) setPalettes((data as SavedPalette[] | null) ?? []);
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          // Was silently treated as "no palettes" -- an RLS/permission
+          // problem looked exactly like an empty list.
+          console.error("Loading saved palettes failed", error);
+          setLoadError(error.message);
+        }
+        setPalettes((data as SavedPalette[] | null) ?? []);
       });
 
     return () => {
@@ -71,6 +79,10 @@ export function SavedPalettesPage() {
         {palettes === null ? (
           <p className="mt-6 font-display text-[14px]" style={{ color: "#6B6863" }}>
             Loading...
+          </p>
+        ) : loadError ? (
+          <p className="mt-6 font-display text-[14px]" style={{ color: "#B3261E" }}>
+            Couldn't load your saved palettes: {loadError}
           </p>
         ) : palettes.length === 0 ? (
           <p className="mt-6 font-display text-[14px]" style={{ color: "#6B6863" }}>

@@ -236,6 +236,32 @@ export class QuotaExceededError extends Error {
   }
 }
 
+/** Who is asking: the signed-in user's token, else the anonymous device id. */
+async function identityHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session?.access_token) {
+    headers["Authorization"] = `Bearer ${session.access_token}`;
+  } else {
+    headers["X-Device-Id"] = getDeviceId();
+  }
+  return headers;
+}
+
+/**
+ * Today's remaining generations for the current identity, WITHOUT spending
+ * one. Lets the credits badge be correct right after a page reload.
+ */
+export async function fetchGenerationCredits(opts?: WakeupOptions): Promise<PaletteCredits> {
+  const res = await fetchWithWakeup(
+    `${API_URL}/generation-credits`,
+    { method: "GET", headers: await identityHeaders() },
+    opts,
+  );
+  if (!res.ok) throw new Error("generation-credits failed");
+  return (await res.json()) as PaletteCredits;
+}
+
 export async function generatePalette(
   pickedColor: string,
   category: Category,
@@ -247,13 +273,7 @@ export async function generatePalette(
   form.append("category", CATEGORY_CODE[category]);
   form.append("variation", String(variation));
 
-  const headers: Record<string, string> = {};
-  const { data: { session } } = await supabase.auth.getSession();
-  if (session?.access_token) {
-    headers["Authorization"] = `Bearer ${session.access_token}`;
-  } else {
-    headers["X-Device-Id"] = getDeviceId();
-  }
+  const headers = await identityHeaders();
 
   const res = await fetchWithWakeup(
     `${API_URL}/generate-palette`,

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
   extractDominantColors,
+  fetchGenerationCredits,
   generatePalette,
   generateTintRamp,
   nextHoverColor,
@@ -72,12 +73,28 @@ export function Workspace({
     supabase.auth.getSession().then(({ data }) => setIsSignedIn(!!data.session));
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
       setIsSignedIn(!!session);
-      setCredits(null); // stale count from the other identity -- drop it
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const creditsMax = isSignedIn ? 10 : 3;
+  // Load today's real remaining count from the server on page load and
+  // whenever the identity changes (login/logout). Without this the badge
+  // can only learn the count from a generation, so after a reload it fell
+  // back to "full" even when the daily limit was already used up.
+  useEffect(() => {
+    let cancelled = false;
+    setCredits(null); // stale count from the other identity -- drop it
+    fetchGenerationCredits()
+      .then((c) => {
+        if (!cancelled) setCredits(c);
+      })
+      .catch((err) => console.error("Could not load generation credits", err));
+    return () => {
+      cancelled = true;
+    };
+  }, [isSignedIn]);
+
+  const creditsMax = credits?.max ?? (isSignedIn ? 10 : 3);
   const creditsRemaining = credits?.remaining ?? creditsMax;
  
   // Hovering/focusing the Save button rerolls its color, same pool and
@@ -199,6 +216,8 @@ export function Workspace({
           setOutput(null);
           if (err instanceof QuotaExceededError) {
             setQuotaError(err.message);
+            // The server says we're out: make the badge say so too.
+            setCredits({ remaining: 0, max: creditsMax });
           } else {
             console.error("Palette generation failed -- is the backend reachable?", err);
             setGenError(true);
@@ -240,9 +259,10 @@ export function Workspace({
     // insert. That function is what atomically checks + deducts 1 credit
     // and saves the palette in the same transaction -- a direct insert here
     // would save the palette for free and never touch ai_credits at all.
-    const { error } = await supabase.rpc("create_palette", { colors: toSave });
+    const { data: saved, error } = await supabase.rpc("create_palette", { colors: toSave });
 
     if (error) {
+      console.error("create_palette failed", error);
       const outOfCredits = error.message.includes("no ai credits remaining");
       setSaveState(outOfCredits ? "no-credits" : "error");
       // "no-credits" stays put (it doubles as a button to /upgrade) instead
@@ -250,6 +270,15 @@ export function Workspace({
       if (!outOfCredits) {
         setTimeout(() => setSaveState("idle"), 2200);
       }
+      return;
+    }
+
+    // The function returns the inserted row. No row back means nothing was
+    // really saved, so don't show "saved".
+    if (!saved || !(saved as { id?: string }).id) {
+      console.error("create_palette returned no row", saved);
+      setSaveState("error");
+      setTimeout(() => setSaveState("idle"), 2200);
       return;
     }
 
@@ -437,7 +466,7 @@ export function Workspace({
           </div>
 
           <p className="mt-3 text-center font-display text-[12px]" style={{ color: "#6B6863" }}>
-            {creditsRemaining} / {creditsMax} credits today
+            {credits ? creditsRemaining : "–"} / {creditsMax} credits today
             {!isSignedIn && creditsRemaining <= 0 && " — log in for more"}
           </p>
 
