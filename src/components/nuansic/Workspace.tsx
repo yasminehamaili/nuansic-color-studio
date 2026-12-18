@@ -8,6 +8,7 @@ import {
   readableTextOn,
   rgbToHex,
   QuotaExceededError,
+  warmUpBackend,
   type Category,
   type PaletteColor,
   type PaletteCredits,
@@ -53,6 +54,14 @@ export function Workspace({
   const [loadingPalette, setLoadingPalette] = useState(false);
   const [genError, setGenError] = useState(false);
   const [quotaError, setQuotaError] = useState<string | null>(null);
+  // True while the (free-tier) backend is asleep and requests are being retried.
+  const [waking, setWaking] = useState(false);
+
+  // Start waking the backend as soon as the page opens, so it is usually
+  // ready by the time the visitor has picked an image.
+  useEffect(() => {
+    warmUpBackend();
+  }, []);
   const [credits, setCredits] = useState<PaletteCredits | null>(null);
   const [isSignedIn, setIsSignedIn] = useState(false);
 
@@ -146,7 +155,9 @@ export function Workspace({
     setVariation(0);
     setOutput(null);
     try {
-      const colors = await extractDominantColors(file, 6);
+      const colors = await extractDominantColors(file, 6, {
+        onWaking: () => setWaking(true),
+      });
       setExtracted(colors);
     } catch (err) {
       // Was previously a silent no-op -- the color swatches would just
@@ -156,6 +167,8 @@ export function Workspace({
       // origin) -- both show up clearly in the browser console now.
       console.error("Color extraction failed -- is the backend reachable?", err);
       setExtracted([]);
+    } finally {
+      setWaking(false);
     }
   };
  
@@ -170,7 +183,11 @@ export function Workspace({
     setLoadingPalette(true);
     setGenError(false);
     setQuotaError(null);
-    generatePalette(picked, category, variation)
+    generatePalette(picked, category, variation, {
+      onWaking: () => {
+        if (!cancelled) setWaking(true);
+      },
+    })
       .then((result) => {
         if (!cancelled) {
           setOutput(result.palette);
@@ -189,7 +206,10 @@ export function Workspace({
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingPalette(false);
+        if (!cancelled) {
+          setLoadingPalette(false);
+          setWaking(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -376,8 +396,8 @@ export function Workspace({
           <div
             className="mt-3 flex h-[130px] w-full max-w-[460px] items-center justify-center gap-2 rounded-[10px] p-3 sm:h-[180px] sm:p-4 lg:h-[320px]">
             {loadingPalette ? (
-              <span className="font-display text-[14px]" style={{ color: "#6B6863" }}>
-                generating...
+              <span className="px-4 text-center font-display text-[14px]" style={{ color: "#6B6863" }}>
+                {waking ? "waking up the server, this can take up to a minute..." : "generating..."}
               </span>
             ) : output ? (
               output.map((c, i) => (

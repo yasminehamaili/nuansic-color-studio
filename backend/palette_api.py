@@ -206,12 +206,20 @@ def _consume(owner_type: str, owner_key: str, max_credits: int) -> tuple[bool, i
         # Quota system not configured (e.g. local dev without Supabase
         # env vars) -- fail open rather than breaking generation entirely.
         return True, max_credits
-    result = _supabase_admin.rpc(
-        "consume_generation_credit",
-        {"p_owner_type": owner_type, "p_owner_key": owner_key, "p_max_credits": max_credits},
-    ).execute()
-    row = result.data[0]
-    return row["allowed"], row["credits_remaining"]
+    try:
+        result = _supabase_admin.rpc(
+            "consume_generation_credit",
+            {"p_owner_type": owner_type, "p_owner_key": owner_key, "p_max_credits": max_credits},
+        ).execute()
+        row = result.data[0]
+        return row["allowed"], row["credits_remaining"]
+    except Exception as e:
+        # An unhandled exception here becomes a bare 500 that is returned
+        # OUTSIDE the CORS middleware, so the browser reports a misleading
+        # "blocked by CORS policy". Raising HTTPException keeps the CORS
+        # headers on the response and puts the real reason in the logs.
+        print(f"[quota] consume_generation_credit failed: {type(e).__name__}: {e}")
+        raise HTTPException(500, "Quota service error, please try again.")
 
 
 async def check_generation_quota(request: Request, authorization: str | None, x_device_id: str | None) -> dict:

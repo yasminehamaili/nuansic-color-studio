@@ -118,6 +118,59 @@ export function readableTextOn(hex: string) {
   return lum > 0.6 ? "#0B0B0B" : "#F5F5F5";
 }
 
+/* ------------------------ cold-start resilient fetch ----------------------- */
+/**
+ * The backend runs on a free Render instance that goes to sleep after ~15 min
+ * of inactivity. While it wakes up, Render's proxy answers without CORS
+ * headers, so the browser reports a network error / "blocked by CORS" even
+ * though nothing is wrong with the API. fetchWithWakeup retries those cases
+ * for about a minute instead of failing on the first try.
+ */
+export type WakeupOptions = {
+  /** Called each time a retry is about to happen (backend probably asleep). */
+  onWaking?: () => void;
+};
+
+const RETRY_DELAYS_MS = [2000, 4000, 6000, 10000, 15000, 20000];
+const ATTEMPT_TIMEOUT_MS = 30000;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Retries only on network errors and 502/503/504. Real answers (200, 4xx,
+ * 429, 500) are returned immediately, so a generation credit is never spent
+ * twice by a retry.
+ */
+async function fetchWithWakeup(
+  url: string,
+  init: RequestInit,
+  opts: WakeupOptions = {},
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (![502, 503, 504].includes(res.status)) return res;
+      lastError = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt === RETRY_DELAYS_MS.length) break;
+    opts.onWaking?.();
+    await sleep(RETRY_DELAYS_MS[attempt]!);
+  }
+  throw lastError;
+}
+
+/** Fire-and-forget: starts waking the backend while the user is still choosing. */
+export function warmUpBackend() {
+  fetch(`${API_URL}/health`, { mode: "no-cors" }).catch(() => {});
+}
+
 /* --------------------------- extraction (real API) ------------------------ */
 /**
  * Sends the image to the trained backend, gets back candidate colors found
@@ -126,14 +179,16 @@ export function readableTextOn(hex: string) {
 export async function extractDominantColors(
   file: File,
   _count = 6,
+  opts?: WakeupOptions,
 ): Promise<string[]> {
   const form = new FormData();
   form.append("image", file);
 
-  const res = await fetch(`${API_URL}/extract-colors`, {
-    method: "POST",
-    body: form,
-  });
+  const res = await fetchWithWakeup(
+    `${API_URL}/extract-colors`,
+    { method: "POST", body: form },
+    opts,
+  );
   if (!res.ok) throw new Error("extract-colors failed");
   const data = await res.json();
   return data.colors as string[];
@@ -185,6 +240,7 @@ export async function generatePalette(
   pickedColor: string,
   category: Category,
   variation = 0,
+  opts?: WakeupOptions,
 ): Promise<PaletteResult> {
   const form = new FormData();
   form.append("base_color", pickedColor);
@@ -199,11 +255,11 @@ export async function generatePalette(
     headers["X-Device-Id"] = getDeviceId();
   }
 
-  const res = await fetch(`${API_URL}/generate-palette`, {
-    method: "POST",
-    headers,
-    body: form,
-  });
+  const res = await fetchWithWakeup(
+    `${API_URL}/generate-palette`,
+    { method: "POST", headers, body: form },
+    opts,
+  );
 
   if (res.status === 429) {
     const data = await res.json().catch(() => null);
