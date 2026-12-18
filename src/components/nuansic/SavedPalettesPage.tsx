@@ -70,7 +70,7 @@ export function SavedPalettesPage() {
 
   return (
     <PageShell>
-    <div className="w-full bg-[#FAFAFA] px-6 py-16">
+    <div className="w-full bg-[#F5F5F5] px-6 py-16">
       <div className="mx-auto max-w-[700px]">
         <p className="font-display text-[24px] font-bold" style={{ color: "#0B0B0B" }}>
           Saved Palettes
@@ -86,7 +86,7 @@ export function SavedPalettesPage() {
           </p>
         ) : palettes.length === 0 ? (
           <p className="mt-6 font-display text-[14px]" style={{ color: "#6B6863" }}>
-            No saved palettes yet — generate one in the Workspace and hit "Save palette."
+            No saved palettes yet, generate one in the Workspace and hit "Save palette."
           </p>
         ) : (
           <div className="mt-6 flex flex-col gap-4">
