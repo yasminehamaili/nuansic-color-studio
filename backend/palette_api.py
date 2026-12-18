@@ -62,16 +62,23 @@ CATEGORIES = ["uiux", "graphic_design", "home_interior", "fashion"]
 # safe here because allow_credentials is never turned on (auth uses a
 # Bearer token, not cookies).
 _allowed = os.environ.get("ALLOWED_ORIGINS", "")
-ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()] or [
-    # 8080 is where `npm run dev` actually serves: @lovable.dev/vite-tanstack-config
-    # pins the Vite dev server to port 8080 (see vite.config.ts).
+# Exact-match origins: no path, no trailing slash. A trailing "/" in the env
+# var (e.g. "https://nuansic.me/") would never match the browser's Origin
+# header and silently produces "No Access-Control-Allow-Origin" errors.
+_env_origins = [o.strip().rstrip("/") for o in _allowed.split(",") if o.strip()]
+
+# Production origins are always allowed so a missing/typo'd env var can't
+# break the live site again; extra origins can still be added via the env var.
+_DEFAULT_ORIGINS = [
+    "https://nuansic.me",
+    "https://www.nuansic.me",
+    # Local dev (`npm run dev` serves on 8080, see vite.config.ts)
     "http://localhost:8080",
     "http://127.0.0.1:8080",
     "http://localhost:3000",
     "http://localhost:5173",
 ]
-
-ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()]
+ALLOWED_ORIGINS = list(dict.fromkeys(_DEFAULT_ORIGINS + _env_origins))
 
 
 app = FastAPI(title="Palette AI")
@@ -139,7 +146,7 @@ async def rate_limit(request, call_next):
 # always has ALLOWED_ORIGINS set.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
@@ -175,13 +182,14 @@ USER_MAX_CREDITS = 10
 ANON_IP_MAX_CREDITS = 30
 
 # ---------------------------------------------------------------------------
-# Groq (Color of the Day copy)
+# AI Grid (Color of the Day copy)
 # ---------------------------------------------------------------------------
 # Phrases the daily color-theory facts as a headline + sentence. The facts
 # themselves still come from the rule-based *_theory modules below -- Groq
 # is only used for wording, never for deciding what's true about the color.
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-GROQ_MODEL = "llama-3.3-70b-versatile"
+AIGRID_API_KEY = os.environ.get("AIGRID_API_KEY")
+AIGRID_BASE_URL = (os.environ.get("AIGRID_BASE_URL") or "").rstrip("/")  # e.g. https://.../v1
+AIGRID_MODEL = os.environ.get("AIGRID_MODEL")
 
 
 def _client_ip(request: Request) -> str:
@@ -416,10 +424,11 @@ _cotd_llm_cache: dict[str, dict] = {}  # date_str -> {category: {"headline", "de
 
 
 def _llm_headline_for(category: str, base_hex: str, facts: dict) -> dict | None:
-    """Ask Groq to re-phrase today's color-theory facts as a headline + one
-    sentence. Returns None on any failure so the caller falls back to the
-    rule-based text -- a slow/down Groq must never break this endpoint."""
-    if not GROQ_API_KEY:
+    """Ask AI Grid (OpenAI-compatible) to re-phrase today's color-theory facts
+    as a headline + one sentence. Returns None on any failure so the caller
+    falls back to the rule-based text -- a slow/down LLM must never break
+    this endpoint."""
+    if not (AIGRID_API_KEY and AIGRID_BASE_URL and AIGRID_MODEL):
         return None
 
     prompt = (
@@ -432,24 +441,25 @@ def _llm_headline_for(category: str, base_hex: str, facts: dict) -> dict | None:
     )
     try:
         resp = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            f"{AIGRID_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {AIGRID_API_KEY}"},
             json={
-                "model": GROQ_MODEL,
+                "model": AIGRID_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.8,
-                "max_tokens": 120,
-                "response_format": {"type": "json_object"},
+                "max_tokens": 200,
             },
-            timeout=8,
+            timeout=20,
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
-        if "headline" in parsed and "detail" in parsed:
-            return {"headline": parsed["headline"], "detail": parsed["detail"]}
-    except Exception:
-        pass
+        # Gemma-style models may wrap JSON in ```json fences or add text.
+        start, end = content.find("{"), content.rfind("}")
+        parsed = json.loads(content[start : end + 1])
+        if parsed.get("headline") and parsed.get("detail"):
+            return {"headline": str(parsed["headline"]), "detail": str(parsed["detail"])}
+    except Exception as e:
+        print(f"[color-of-the-day] AI Grid call failed for {category}: {e}")
     return None
 
 

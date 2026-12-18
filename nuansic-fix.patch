@@ -1,0 +1,207 @@
+diff --git a/backend/palette_api.py b/backend/palette_api.py
+index 6900bed..24e3a50 100644
+--- a/backend/palette_api.py
++++ b/backend/palette_api.py
+@@ -62,16 +62,23 @@ CATEGORIES = ["uiux", "graphic_design", "home_interior", "fashion"]
+ # safe here because allow_credentials is never turned on (auth uses a
+ # Bearer token, not cookies).
+ _allowed = os.environ.get("ALLOWED_ORIGINS", "")
+-ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()] or [
+-    # 8080 is where `npm run dev` actually serves: @lovable.dev/vite-tanstack-config
+-    # pins the Vite dev server to port 8080 (see vite.config.ts).
++# Exact-match origins: no path, no trailing slash. A trailing "/" in the env
++# var (e.g. "https://nuansic.me/") would never match the browser's Origin
++# header and silently produces "No Access-Control-Allow-Origin" errors.
++_env_origins = [o.strip().rstrip("/") for o in _allowed.split(",") if o.strip()]
++
++# Production origins are always allowed so a missing/typo'd env var can't
++# break the live site again; extra origins can still be added via the env var.
++_DEFAULT_ORIGINS = [
++    "https://nuansic.me",
++    "https://www.nuansic.me",
++    # Local dev (`npm run dev` serves on 8080, see vite.config.ts)
+     "http://localhost:8080",
+     "http://127.0.0.1:8080",
+     "http://localhost:3000",
+     "http://localhost:5173",
+ ]
+-
+-ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()]
++ALLOWED_ORIGINS = list(dict.fromkeys(_DEFAULT_ORIGINS + _env_origins))
+ 
+ 
+ app = FastAPI(title="Palette AI")
+@@ -139,7 +146,7 @@ async def rate_limit(request, call_next):
+ # always has ALLOWED_ORIGINS set.
+ app.add_middleware(
+     CORSMiddleware,
+-    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["*"],
++    allow_origins=ALLOWED_ORIGINS,
+     allow_methods=["GET", "POST"],
+     allow_headers=["*"],
+ )
+@@ -175,13 +182,14 @@ USER_MAX_CREDITS = 10
+ ANON_IP_MAX_CREDITS = 30
+ 
+ # ---------------------------------------------------------------------------
+-# Groq (Color of the Day copy)
++# AI Grid (Color of the Day copy)
+ # ---------------------------------------------------------------------------
+ # Phrases the daily color-theory facts as a headline + sentence. The facts
+ # themselves still come from the rule-based *_theory modules below -- Groq
+ # is only used for wording, never for deciding what's true about the color.
+-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+-GROQ_MODEL = "llama-3.3-70b-versatile"
++AIGRID_API_KEY = os.environ.get("AIGRID_API_KEY")
++AIGRID_BASE_URL = (os.environ.get("AIGRID_BASE_URL") or "").rstrip("/")  # e.g. https://.../v1
++AIGRID_MODEL = os.environ.get("AIGRID_MODEL")
+ 
+ 
+ def _client_ip(request: Request) -> str:
+@@ -416,10 +424,11 @@ _cotd_llm_cache: dict[str, dict] = {}  # date_str -> {category: {"headline", "de
+ 
+ 
+ def _llm_headline_for(category: str, base_hex: str, facts: dict) -> dict | None:
+-    """Ask Groq to re-phrase today's color-theory facts as a headline + one
+-    sentence. Returns None on any failure so the caller falls back to the
+-    rule-based text -- a slow/down Groq must never break this endpoint."""
+-    if not GROQ_API_KEY:
++    """Ask AI Grid (OpenAI-compatible) to re-phrase today's color-theory facts
++    as a headline + one sentence. Returns None on any failure so the caller
++    falls back to the rule-based text -- a slow/down LLM must never break
++    this endpoint."""
++    if not (AIGRID_API_KEY and AIGRID_BASE_URL and AIGRID_MODEL):
+         return None
+ 
+     prompt = (
+@@ -432,24 +441,25 @@ def _llm_headline_for(category: str, base_hex: str, facts: dict) -> dict | None:
+     )
+     try:
+         resp = requests.post(
+-            "https://api.groq.com/openai/v1/chat/completions",
+-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
++            f"{AIGRID_BASE_URL}/chat/completions",
++            headers={"Authorization": f"Bearer {AIGRID_API_KEY}"},
+             json={
+-                "model": GROQ_MODEL,
++                "model": AIGRID_MODEL,
+                 "messages": [{"role": "user", "content": prompt}],
+                 "temperature": 0.8,
+-                "max_tokens": 120,
+-                "response_format": {"type": "json_object"},
++                "max_tokens": 200,
+             },
+-            timeout=8,
++            timeout=20,
+         )
+         resp.raise_for_status()
+         content = resp.json()["choices"][0]["message"]["content"]
+-        parsed = json.loads(content)
+-        if "headline" in parsed and "detail" in parsed:
+-            return {"headline": parsed["headline"], "detail": parsed["detail"]}
+-    except Exception:
+-        pass
++        # Gemma-style models may wrap JSON in ```json fences or add text.
++        start, end = content.find("{"), content.rfind("}")
++        parsed = json.loads(content[start : end + 1])
++        if parsed.get("headline") and parsed.get("detail"):
++            return {"headline": str(parsed["headline"]), "detail": str(parsed["detail"])}
++    except Exception as e:
++        print(f"[color-of-the-day] AI Grid call failed for {category}: {e}")
+     return None
+ 
+ 
+diff --git a/src/components/PaletteGenerator.tsx b/src/components/PaletteGenerator.tsx
+index a269a79..5bb3089 100644
+--- a/src/components/PaletteGenerator.tsx
++++ b/src/components/PaletteGenerator.tsx
+@@ -1,11 +1,11 @@
+ import { useState } from "react";
++import { API_URL } from "@/lib/api-url";
+ 
+ // Falls back to localhost for local dev only. In production this MUST be
+ // set to wherever the FastAPI backend (backend/palette_api.py) is actually
+ // deployed — Railway/Render/Fly.io, per the project's own deploy notes.
+ // Without this env var set, palette generation silently fails for every
+ // real visitor, since their browser has no server listening on localhost.
+-const API_URL = import.meta.env['VITE_PALETTE_API_URL'] || "http://localhost:8000";
+ 
+ function PaletteGenerator() {
+   const [extractedColors, setExtractedColors] = useState<string[]>([]);
+diff --git a/src/components/nuansic/ColorOfTheDay.tsx b/src/components/nuansic/ColorOfTheDay.tsx
+index acb7741..369c3b8 100644
+--- a/src/components/nuansic/ColorOfTheDay.tsx
++++ b/src/components/nuansic/ColorOfTheDay.tsx
+@@ -1,11 +1,6 @@
+ import { useEffect, useState } from "react";
+ 
+-// Falls back to localhost for local dev only. In production this MUST be
+-// set to wherever the FastAPI backend (backend/palette_api.py) is actually
+-// deployed — Railway/Render/Fly.io, per the project's own deploy notes.
+-// Without this env var set, palette generation silently fails for every
+-// real visitor, since their browser has no server listening on localhost.
+-const API_URL = import.meta.env['VITE_PALETTE_API_URL'] || "http://localhost:8000";
++import { API_URL } from "@/lib/api-url";
+ 
+ const LABELS: Record<string, string> = {
+   uiux: "UI/UX",
+@@ -30,7 +25,10 @@ export function ColorOfTheDay() {
+   useEffect(() => {
+     let cancelled = false;
+     fetch(`${API_URL}/color-of-the-day`)
+-      .then((res) => res.json())
++      .then((res) => {
++        if (!res.ok) throw new Error(`HTTP ${res.status}`);
++        return res.json();
++      })
+       .then((json) => {
+         if (!cancelled) setData(json);
+       })
+@@ -78,10 +76,10 @@ export function ColorOfTheDay() {
+                 >
+                   {LABELS[category] ?? category}
+                 </p>
+-                <p className="mt-1 font-display text-[14px] font-bold text-#0B0B0B">
++                <p className="mt-1 font-display text-[14px] font-bold text-[#0B0B0B]">
+                   {entry.headline}
+                 </p>
+-                <p className="mt-1 font-display text-[12px] leading-snug text-#0B0B0B/70">
++                <p className="mt-1 font-display text-[12px] leading-snug text-[#0B0B0B]/70">
+                   {entry.detail}
+                 </p>
+               </div>
+diff --git a/src/lib/api-url.ts b/src/lib/api-url.ts
+new file mode 100644
+index 0000000..6d0d4c1
+--- /dev/null
++++ b/src/lib/api-url.ts
+@@ -0,0 +1,10 @@
++/**
++ * Base URL of the FastAPI palette backend (backend/palette_api.py).
++ * Trailing slashes are stripped so `${API_URL}/color-of-the-day` can never
++ * become `...onrender.com//color-of-the-day` (double slash).
++ */
++const raw =
++  (import.meta.env["VITE_PALETTE_API_URL"] as string | undefined) ||
++  "http://localhost:8000";
++
++export const API_URL = raw.trim().replace(/\/+$/, "");
+diff --git a/src/lib/color-ai.ts b/src/lib/color-ai.ts
+index 3a5929a..02c1b50 100644
+--- a/src/lib/color-ai.ts
++++ b/src/lib/color-ai.ts
+@@ -6,13 +6,8 @@
+  */
+ import { supabase } from "./supabase-client";
+ import { getDeviceId } from "./device-id";
++import { API_URL } from "./api-url";
+ 
+-// Falls back to localhost for local dev only. In production this MUST be
+-// set to wherever the FastAPI backend (backend/palette_api.py) is actually
+-// deployed — Railway/Render/Fly.io, per the project's own deploy notes.
+-// Without this env var set, palette generation silently fails for every
+-// real visitor, since their browser has no server listening on localhost.
+-const API_URL = import.meta.env['VITE_PALETTE_API_URL'] || "http://localhost:8000";
+ 
+ /**
+  * A large, hue-diverse "pretty color" pool (100 colors).

@@ -1,11 +1,6 @@
 import { useEffect, useState } from "react";
 
-// Falls back to localhost for local dev only. In production this MUST be
-// set to wherever the FastAPI backend (backend/palette_api.py) is actually
-// deployed — Railway/Render/Fly.io, per the project's own deploy notes.
-// Without this env var set, palette generation silently fails for every
-// real visitor, since their browser has no server listening on localhost.
-const API_URL = import.meta.env['VITE_PALETTE_API_URL'] || "http://localhost:8000";
+import { API_URL } from "../../lib/api-url";
 
 const LABELS: Record<string, string> = {
   uiux: "UI/UX",
@@ -30,7 +25,10 @@ export function ColorOfTheDay() {
   useEffect(() => {
     let cancelled = false;
     fetch(`${API_URL}/color-of-the-day`)
-      .then((res) => res.json())
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
       .then((json) => {
         if (!cancelled) setData(json);
       })
@@ -78,10 +76,10 @@ export function ColorOfTheDay() {
                 >
                   {LABELS[category] ?? category}
                 </p>
-                <p className="mt-1 font-display text-[14px] font-bold text-#0B0B0B">
+                <p className="mt-1 font-display text-[14px] font-bold text-[#0B0B0B]">
                   {entry.headline}
                 </p>
-                <p className="mt-1 font-display text-[12px] leading-snug text-#0B0B0B/70">
+                <p className="mt-1 font-display text-[12px] leading-snug text-[#0B0B0B]/70">
                   {entry.detail}
                 </p>
               </div>
